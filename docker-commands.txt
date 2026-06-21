@@ -1,0 +1,18 @@
+getting inside mysql server for source db 
+
+docker exec -it mysql-source mysql -uroot -proot inventory
+
+
+insert table statement :- INSERT INTO customers (first_name, last_name, email) VALUES ('Hari', 'Adhikari', 'HariAdhikari@example.com');
+
+selecting the consumer table :-  docker exec -it mysql-target mysql -uroot -proot target_db -e "SELECT * FROM customers_sync;"
+
+listining to the topic :-
+ docker exec -it cdc-pipeline-kafka-1 bash -c "/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic dbserver1.inventory.customers --from-beginning"
+ 
+checking status of the connector : curl.exe http://localhost:8086/connectors/inventory-connector/status
+
+executing json for kafka connect :- 
+curl.exe -X POST -H "Content-Type: application/json" --data "@register-mysql-connector.json" http://localhost:8086/connectors
+
+starting containers :- docker compose up -d

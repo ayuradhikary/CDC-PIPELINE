@@ -1,0 +1,145 @@
+Configurations meaning inside register-mysql-connector.json :-
+-------------------------------------------------------------
+
+"name": "inventory-connector" — the ID for this specific job inside Kafka Connect.
+ You'll use this exact string in URLs like /connectors/inventory-connector/status to 
+ check on it later.
+
+"connector.class": "io.debezium.connector.mysql.MySqlConnector" — which plugin class 
+should run this job. Kafka Connect can host many different kinds of connectors 
+(MySQL, Postgres, MongoDB, etc.); this line says "use the MySQL one specifically."
+
+"tasks.max": "1" — how many parallel workers this connector is allowed to spawn. 
+MySQL's binlog is one single ordered stream, so this stays at 1 — there's nothing 
+to parallelize.
+
+"database.hostname": "mysql-source" — the address of the MySQL server to connect to. 
+It's the Docker service name, not localhost, because this config runs inside the connect 
+container, which reaches other containers by service name.
+
+"database.port": "3306" — the port MySQL listens on inside that container 
+(note: container-internal port, not the host-mapped 3306/3307 you use from your laptop).
+
+"database.user": "debezium" and "database.password": "dbz" — the credentials used to 
+log into MySQL. This is the same user you gave REPLICATION SLAVE/REPLICATION CLIENT/RELOAD 
+privileges to in the init SQL script.
+
+"database.server.id": "184054" — a unique numeric ID Debezium uses to identify itself
+ to MySQL's replication system, since it's pretending to be a replica server reading the
+  binlog. Just needs to be unique on the network; the actual number is arbitrary.
+
+"topic.prefix": "dbserver1" — becomes the first part of every Kafka topic name this 
+connector creates. Combined with the database and table name, it produces 
+dbserver1.inventory.customers.
+
+"database.include.list": "inventory" — restricts the connector to only this one
+ MySQL database, ignoring any others that might exist on the same server.
+
+"table.include.list": "inventory.customers" — further restricts it to just this one 
+table within that database. To watch more tables you'd add them here, comma-separated, 
+e.g. "inventory.customers,inventory.orders".
+
+"schema.history.internal.kafka.bootstrap.servers": "kafka:9092" — tells Debezium which 
+Kafka broker to use for storing its own record of the table's schema over time 
+(column names/types), separate from the actual data.
+
+"schema.history.internal.kafka.topic": "schema-changes.inventory" — the specific topic 
+name where that schema history gets stored. You'll never read this topic directly; it's 
+internal bookkeeping for Debezium itself.
+
+"include.schema.changes": "true" — turns on actually recording DDL changes
+ (like ALTER TABLE) into that schema history topic.
+"key.converter" and "value.converter", both set to
+ "org.apache.kafka.connect.json.JsonConverter" — tells Kafka Connect to serialize 
+ both the message key and the message body as JSON, rather than something like Avro.
+
+
+ How did debezium is reading the bean log?
+ ------------------------------------------
+
+ Step one — turning the binlog on at all, in the command: section of 
+ mysql-source in docker-compose.yml:
+
+ command:
+  - --log-bin=mysql-bin
+  - --binlog-format=ROW
+
+Step two — giving the debezium user permission to read that log, the GRANT statement 
+in the init script (explained in detail below). This doesn't connect anything by itself — 
+it just authorizes that specific user account to be allowed to do the kind of connection 
+Debezium needs to make. :-
+
+GRANT REPLICATION SLAVE, REPLICATION CLIENT, RELOAD ON *.* TO 'debezium'@'%';
+
+Step three — telling Debezium which user and host to actually connect as, 
+in register-mysql-connector.json:
+
+"database.hostname": "mysql-source",
+"database.port": "3306",
+"database.user": "debezium",
+"database.password": "dbz",
+
+Breaking down the GRANT line
+-----------------------------
+
+'debezium'@'%' identifies who is receiving these privileges. MySQL user identity isn't 
+just a username — it's a username plus a host pattern describing where the connection 
+is allowed to come from. % is a wildcard meaning "any host." This matters here because 
+the connect container has its own IP address inside the Docker network, which isn't 
+something you'd want to hardcode — % just says "this username, connecting from anywhere, 
+gets these rights."
+
+REPLICATION SLAVE is the literal permission to issue that "register me as a replica 
+and stream me the binlog". This is the one that actually 
+makes the live change-streaming possible — without it, MySQL refuses the connection the
+moment Debezium tries to start tailing the binlog.
+
+REPLICATION CLIENT is a smaller, related privilege that allows running administrative 
+status queries like checking the current binlog file name and position. Debezium needs 
+this to figure out exactly where in the log to start reading.
+
+RELOAD allows running commands like FLUSH TABLES WITH READ LOCK. 
+Debezium briefly uses this during its very first startup, while taking the initial 
+snapshot of existing rows — it momentarily locks tables to guarantee the snapshot
+represents one consistent instant in time, with no writes happening mid-snapshot that
+could leave it half-updated. Once the snapshot's done, the lock is released immediately.
+
+ON *.* means these privileges apply across the entire MySQL server — every database, 
+every table — rather than being scoped to just inventory(current database name). 
+This isn't a choice we made 
+loosely; MySQL doesn't allow scoping REPLICATION SLAVE/REPLICATION CLIENT to a single 
+database at all, because the binlog itself isn't per-database — it's one continuous log 
+covering everything that happens on the server. Debezium still only acts on
+inventory.customers in practice, but that filtering happens in the connector config 
+(database.include.list, table.include.list), in software, after it 
+receives the full stream — not at the MySQL permission level.
+
+
+One more thing worth noting: this GRANT is separate from, and in addition to, 
+the regular data access the debezium user already has. When the MySQL Docker image
+creates a user via the MYSQL_USER/MYSQL_PASSWORD environment variables, it automatically
+grants that user full privileges on the one database named by MYSQL_DATABASE (inventory) —
+that's what lets Debezium run normal SELECT queries during the snapshot phase. 
+The explicit GRANT statement is what layers the replication-specific, server-wide 
+privileges on top of that.
+
+//in which topic the kafka consumer should listen?
+
+Debezium's naming rule is fixed: <topic.prefix>.<database>.<table>. 
+So dbserver1 + inventory + customers get joined together into dbserver1.inventory.customers,
+automatically, the moment the connector starts watching that table. If you added another table to
+table.include.list, say inventory.orders, Debezium would automatically create a second, 
+separate topic called dbserver1.inventory.orders for it — one topic per table, always 
+following that same pattern.
+
+The "producer" side of this is Kafka Connect itself, not something separate.
+Kafka Connect provides the framework for talking to Kafka; the Debezium plugin running
+inside it is just logic that decides what events to send and what to name the topic — but 
+the actual act of publishing a message uses Kafka Connect's own internal Kafka producer, 
+which connects using BOOTSTRAP_SERVERS: kafka:9092 from the connect service in
+docker-compose.yml. So the chain is: Debezium reads a binlog 
+event → decides "this belongs on dbserver1.inventory.customers" based on the naming 
+rule above → hands it to Kafka Connect's producer → Kafka Connect actually writes it to
+that topic on the broker. You also don't need to manually create that topic 
+beforehand — Kafka creates topics automatically the first time something is published 
+to them, unless that behavior has been explicitly disabled.
